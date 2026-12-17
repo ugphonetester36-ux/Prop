@@ -1,0 +1,1305 @@
+--[[
+	PropSet
+	An executor script that builds the prop set of the toolkit in the world.
+	43 props, every one of them in its own shape and in stone, in wood and
+	in crystal. The models are the same as the ones that were built in
+	Blender, they are rebuilt here out of anchored parts.
+
+	Usage
+		PropSet.build()                     build the whole set as a grid
+		PropSet.build({ variants = false }) build only the 43 props
+		PropSet.build({ labels = false })   build it without the names
+		PropSet.spawn("Axe", "Crystal")     build one prop in front of you
+		PropSet.clear()                     remove everything that was built
+]]
+
+
+-- ============================================================
+-- 01_Core.lua
+-- ============================================================
+
+--[[
+	PropSet
+	The prop set of the toolkit, rebuilt in the world as anchored models.
+	Every prop is made from the same parts as the models that were built in
+	Blender, the stone, the wood and the crystal version of a prop is the
+	same model with another material on the working end.
+]]
+
+-- Check for table that is shared between executions.
+if not shared then
+	return warn("No shared, no script.")
+end
+
+-- Initialize Luraph globals if they do not exist.
+loadstring("getfenv().LPH_NO_VIRTUALIZE = function(...) return ... end")()
+
+getfenv().PP_SCRAMBLE_NUM = function(...) return ... end
+getfenv().PP_SCRAMBLE_STR = function(...) return ... end
+getfenv().PP_SCRAMBLE_RE_NUM = function(...) return ... end
+
+local PropSet = {}
+PropSet.__index = PropSet
+
+-- Constants.
+local ROOT_NAME = "PropSet"
+local UNIT = 3.5 -- The size of one unit of the models in studs.
+local SPACING = 4.4 -- The distance between two props in the showroom.
+local COLUMNS = 14 -- The width of the showroom in props.
+local AUTO_BUILD = true -- Build the showroom when the script runs.
+local RING_MIN_SEGMENTS = 8 -- The least parts that make up one ring.
+local RING_MAX_SEGMENTS = 18 -- The most parts that make up one ring.
+local METAL_KEYS = { "steel", "iron", "lead", "gold", "brass", "copper" } -- The materials that get swapped for a version.
+
+-- Services.
+local workspaceService = game:GetService("Workspace")
+
+-- State.
+local materialOverride = {} -- The materials that are swapped while a version is built.
+local builders = {} -- The builder of every prop, by name.
+local rootFolder = nil -- The folder that holds everything that was built.
+
+---The palette of the set, every entry is a material and a colour.
+local MATERIALS = {
+	wood = { material = Enum.Material.WoodPlanks, color = Color3.fromRGB(97, 56, 26) },
+	darkwood = { material = Enum.Material.Wood, color = Color3.fromRGB(48, 28, 15) },
+	bamboo = { material = Enum.Material.Wood, color = Color3.fromRGB(168, 133, 66) },
+	stone = { material = Enum.Material.Slate, color = Color3.fromRGB(112, 112, 117) },
+	slate = { material = Enum.Material.Slate, color = Color3.fromRGB(66, 69, 77) },
+	granite = { material = Enum.Material.Granite, color = Color3.fromRGB(140, 135, 128) },
+	crystal = { material = Enum.Material.Neon, color = Color3.fromRGB(61, 173, 235), transparency = 0.35 },
+	steel = { material = Enum.Material.Metal, color = Color3.fromRGB(153, 161, 173) },
+	iron = { material = Enum.Material.Metal, color = Color3.fromRGB(77, 79, 87) },
+	gold = { material = Enum.Material.Metal, color = Color3.fromRGB(235, 181, 66) },
+	brass = { material = Enum.Material.Metal, color = Color3.fromRGB(189, 143, 61) },
+	copper = { material = Enum.Material.Metal, color = Color3.fromRGB(189, 110, 51) },
+	lead = { material = Enum.Material.Metal, color = Color3.fromRGB(102, 107, 117) },
+	leather = { material = Enum.Material.Fabric, color = Color3.fromRGB(84, 46, 26) },
+	darkleather = { material = Enum.Material.Fabric, color = Color3.fromRGB(43, 28, 20) },
+	cloth = { material = Enum.Material.Fabric, color = Color3.fromRGB(133, 66, 71) },
+	sack = { material = Enum.Material.Fabric, color = Color3.fromRGB(158, 133, 87) },
+	rope = { material = Enum.Material.Fabric, color = Color3.fromRGB(168, 138, 84) },
+	paper = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(230, 219, 189) },
+	glass = { material = Enum.Material.Glass, color = Color3.fromRGB(219, 237, 245), transparency = 0.6 },
+	water = { material = Enum.Material.Glass, color = Color3.fromRGB(51, 133, 209), transparency = 0.45 },
+	amber = { material = Enum.Material.Neon, color = Color3.fromRGB(217, 143, 41) },
+	flame = { material = Enum.Material.Neon, color = Color3.fromRGB(255, 140, 30) },
+	ember = { material = Enum.Material.Neon, color = Color3.fromRGB(255, 184, 61) },
+	glow = { material = Enum.Material.Neon, color = Color3.fromRGB(140, 224, 255) },
+	bone = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(224, 217, 194) },
+	wax = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(230, 219, 184) },
+	charcoal = { material = Enum.Material.Slate, color = Color3.fromRGB(18, 18, 20) },
+	ash = { material = Enum.Material.Concrete, color = Color3.fromRGB(158, 155, 151) },
+	crayon = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(217, 77, 71) },
+	crayon2 = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(64, 122, 209) },
+	crayon3 = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(235, 199, 51) },
+	rubber = { material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(36, 36, 41) },
+}
+
+---Put the material of the palette on a part.
+---@param part Part
+---@param key string
+local function applyMaterial(part, key)
+	-- While a version is built the metal of the working end is swapped
+	-- for the material of that version.
+	local entry = MATERIALS[materialOverride[key] or key]
+
+	if not entry then
+		return
+	end
+
+	-- The colour of a part is deprecated in the newer versions, so it is
+	-- set inside a call that may fail without stopping the build.
+	pcall(function()
+		part.Material = entry.material
+		part.Color = entry.color
+		part.Reflectance = entry.reflectance or 0
+		part.Transparency = entry.transparency or 0
+	end)
+end
+
+---Turn a point of the model into a position in the world.
+---@param point Vector3
+---@return Vector3
+local function scaled(point)
+	return point * UNIT
+end
+
+---Turn the angles of the model into a frame, a frame is taken as it is.
+---@param rotation Vector3 | CFrame | nil
+---@return CFrame
+local function frame(rotation)
+	if rotation == nil then
+		return CFrame.identity
+	end
+	if typeof(rotation) == "CFrame" then
+		return rotation
+	end
+	return CFrame.Angles(rotation.X, rotation.Y, rotation.Z)
+end
+
+-- ============================================================================================
+-- The builder of one prop.
+-- ============================================================================================
+
+---@module PropSet.Builder
+local Builder = {}
+Builder.__index = Builder
+
+---Create a new builder for one prop.
+---@param name string
+---@return Builder
+function Builder.new(name)
+	local self = setmetatable({}, Builder)
+	self.name = name
+	self.model = Instance.new("Model")
+	self.model.Name = name
+	self.parts = {}
+	self.parent = nil
+	return self
+end
+
+---Add a part to the prop.
+---@param name string
+---@param size Vector3
+---@param position Vector3
+---@param rotation CFrame
+---@param shape Enum.PartType
+---@param material string
+---@return Part
+function Builder:_part(name, size, position, rotation, shape, material)
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.Shape = shape
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanTouch = false
+	part.CanQuery = false
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.CFrame = CFrame.new(scaled(position)) * (rotation or CFrame.identity)
+
+	applyMaterial(part, material)
+
+	self.parts[#self.parts + 1] = part
+	part.Parent = self.model
+	return part
+end
+
+---Add a box to the prop.
+---@param size Vector3
+---@param position Vector3
+---@param rotation Vector3
+---@param material string
+---@return Part
+function Builder:cube(size, position, rotation, material)
+	return self:_part("Box", scaled(size), position, frame(rotation or Vector3.zero), Enum.PartType.Block, material)
+end
+
+---Add a cylinder to the prop, its axis runs along the height.
+---@param radius number
+---@param height number
+---@param position Vector3
+---@param rotation Vector3
+---@param material string
+---@return Part
+function Builder:cylinder(radius, height, position, rotation, material)
+	-- A cylinder in Roblox points along the x axis, so it is turned first.
+	local part = self:_part(
+		"Cylinder",
+		Vector3.new(scaled(Vector3.new(height, radius * 2, radius * 2))),
+		position,
+		frame(rotation or Vector3.zero) * CFrame.Angles(0, -math.pi / 2, 0),
+		Enum.PartType.Cylinder,
+		material
+	)
+	return part
+end
+
+---Add a ball to the prop.
+---@param radius number
+---@param position Vector3
+---@param material string
+---@param stretch number
+---@return Part
+function Builder:ball(radius, position, material, stretch)
+	local part = self:_part(
+		"Ball",
+		scaled(Vector3.new(radius * 2, radius * 2, radius * 2)),
+		position,
+		CFrame.identity,
+		Enum.PartType.Ball,
+		material
+	)
+	if stretch then
+		part.Size = scaled(Vector3.new(radius * 2, radius * 2 * stretch, radius * 2))
+	end
+	return part
+end
+
+---Add a wedge to the prop, the slope runs along the x axis.
+---@param size Vector3
+---@param position Vector3
+---@param rotation Vector3
+---@param material string
+---@return Part
+function Builder:wedge(size, position, rotation, material)
+	return self:_part("Wedge", scaled(size), position, frame(rotation or Vector3.zero), Enum.PartType.Wedge, material)
+end
+
+---Add a blade that tapers to a point at the top.
+---@param width number
+---@param height number
+---@param thickness number
+---@param position Vector3
+---@param rotation Vector3 | CFrame | nil
+---@param material string
+---@return Part
+function Builder:upwardBlade(width, height, thickness, position, rotation, material)
+	-- The slope of a wedge runs along the x axis, turning it around the y
+	-- axis puts that slope along the height of the prop.
+	local turn = frame(rotation) * CFrame.Angles(0, math.pi / 2, 0)
+	return self:_part("Blade", scaled(Vector3.new(height, width, thickness)), position, turn, Enum.PartType.Wedge, material)
+end
+
+---Add a blade that tapers to a point at the bottom.
+---@param width number
+---@param height number
+---@param thickness number
+---@param position Vector3
+---@param rotation Vector3 | CFrame | nil
+---@param material string
+---@return Part
+function Builder:downwardBlade(width, height, thickness, position, rotation, material)
+	local turn = frame(rotation) * CFrame.Angles(0, -math.pi / 2, 0)
+	return self:_part("Blade", scaled(Vector3.new(height, width, thickness)), position, turn, Enum.PartType.Wedge, material)
+end
+
+---Add a ring to the prop, it lies in the plane of the xy axis.
+---@param majorRadius number
+---@param minorRadius number
+---@param position Vector3
+---@param rotation Vector3
+---@param material string
+---@return Part[]
+function Builder:ring(majorRadius, minorRadius, position, rotation, material)
+	local created = {}
+	local base = CFrame.new(scaled(position)) * frame(rotation or Vector3.zero)
+
+	-- A small ring needs fewer parts than a big one.
+	local segments = math.floor(majorRadius * 70)
+	segments = math.max(RING_MIN_SEGMENTS, math.min(RING_MAX_SEGMENTS, segments))
+
+	for index = 1, segments do
+		local angle = (index - 1) / segments * math.pi * 2
+		local localPosition = Vector3.new(math.cos(angle) * majorRadius, math.sin(angle) * majorRadius, 0)
+		local part = self:_part(
+			"Ring",
+			scaled(Vector3.new(minorRadius * 2, minorRadius * 2, minorRadius * 2)),
+			Vector3.zero,
+			base * CFrame.new(scaled(localPosition)) * CFrame.Angles(0, 0, angle),
+			Enum.PartType.Block,
+			material
+		)
+		created[#created + 1] = part
+	end
+
+	return created
+end
+
+---Add a tube that follows a line of points to the prop.
+---@param points Vector3[]
+---@param radius number
+---@param material string
+---@return Part[]
+function Builder:tube(points, radius, material)
+	local created = {}
+
+	for index = 1, #points - 1 do
+		local from = scaled(points[index])
+		local to = scaled(points[index + 1])
+		local length = (to - from).Magnitude
+		local part = self:_part(
+			"Tube",
+			Vector3.new(length, radius * 2 * UNIT, radius * 2 * UNIT),
+			Vector3.zero,
+			CFrame.lookAt(from, to) * CFrame.Angles(0, -math.pi / 2, 0),
+			Enum.PartType.Cylinder,
+			material
+		)
+		created[#created + 1] = part
+	end
+
+	return created
+end
+
+---Give the prop its first part as the primary part and return it.
+---@return Model
+function Builder:finish()
+	if self.parts[1] then
+		self.model.PrimaryPart = self.parts[1]
+	end
+	return self.model
+end
+
+-- ============================================================================================
+-- The lifecycle of the script.
+-- ============================================================================================
+
+---Remove every prop that was built before.
+function PropSet.clear()
+	if rootFolder then
+		rootFolder:Destroy()
+		rootFolder = nil
+	end
+end
+
+---Remove the old instance and keep the state that is worth keeping.
+function PropSet.detach()
+	PropSet.clear()
+end
+
+---The folder that holds the props.
+---@return Folder
+function PropSet.getRoot()
+	if not rootFolder then
+		rootFolder = Instance.new("Folder")
+		rootFolder.Name = ROOT_NAME
+		rootFolder.Parent = workspaceService
+	end
+	return rootFolder
+end
+
+-- ============================================================
+-- 02_Props.lua
+-- ============================================================
+
+-- ============================================================================================
+-- The props of the set, every builder makes one model.
+-- ============================================================================================
+
+---The order in which the props are shown.
+local ITEM_ORDER = {
+	"Pickaxe", "Axe", "Shovel", "Hoe", "Shears", "Hammer", "Chisel",
+	"Sword", "Spear", "Dagger", "Bow", "Crossbow", "Shield", "Trap",
+	"FishingRod", "Bucket", "Bottle", "Torch", "Lantern", "FlintStriker",
+	"Compass", "Map", "Clock", "Rope", "Grapple", "Backpack", "ToolBelt",
+	"Wrench", "PaintBrush", "Saw", "AnvilHammer", "EnchantingCrystal",
+	"WateringCan", "SeedPouch", "AshFertilizer", "CookingKnife",
+	"CookingPot", "DryingRack", "Lead", "NameTag", "MemoryLantern",
+	"ChildsDrawing", "KeeperBell",
+}
+
+---The versions every prop is built in.
+local VARIANTS = { "Wood", "Stone", "Crystal" }
+
+---Build a pickaxe with a double point.
+---@return Model
+local function buildPickaxe()
+	local b = Builder.new("Pickaxe")
+	b:cylinder(0.028, 0.78, Vector3.new(0, 0, 0.39), nil, "wood")
+	b:cube(Vector3.new(0.075, 0.075, 0.075), Vector3.new(0, 0, 0.78), nil, "iron")
+	b:wedge(Vector3.new(0.30, 0.10, 0.05), Vector3.new(-0.15, 0, 0.76), Vector3.new(0, math.pi, 0), "steel")
+	b:wedge(Vector3.new(0.30, 0.10, 0.05), Vector3.new(0.15, 0, 0.76), nil, "steel")
+	b:cylinder(0.045, 0.10, Vector3.new(0, 0, 0.78), nil, "iron")
+	return b:finish()
+end
+
+---Build an axe with a bevelled blade.
+---@return Model
+local function buildAxe()
+	local b = Builder.new("Axe")
+	b:cylinder(0.027, 0.66, Vector3.new(0, 0, 0.33), nil, "wood")
+	b:wedge(Vector3.new(0.155, 0.19, 0.032), Vector3.new(0.078, 0, 0.66), nil, "steel")
+	b:wedge(Vector3.new(0.060, 0.13, 0.030), Vector3.new(-0.030, 0, 0.66), Vector3.new(0, math.pi, 0), "steel")
+	b:cube(Vector3.new(0.055, 0.058, 0.115), Vector3.new(0, 0, 0.655), nil, "iron")
+	return b:finish()
+end
+
+---Build a shovel that stands on its blade.
+---@return Model
+local function buildShovel()
+	local b = Builder.new("Shovel")
+	b:cylinder(0.026, 0.70, Vector3.new(0, 0, 0.55), nil, "wood")
+	b:downwardBlade(0.19, 0.27, 0.026, Vector3.new(0, 0, 0.135), nil, "steel")
+	b:cylinder(0.038, 0.10, Vector3.new(0, 0, 0.245), nil, "iron")
+	b:cylinder(0.034, 0.035, Vector3.new(0, 0, 0.31), nil, "iron")
+	b:ring(0.050, 0.013, Vector3.new(0, 0, 0.925), Vector3.new(math.pi / 2, 0, 0), "iron")
+	b:cube(Vector3.new(0.030, 0.030, 0.06), Vector3.new(0, 0, 0.885), nil, "iron")
+	return b:finish()
+end
+
+---Build a hoe with a blade on a neck.
+---@return Model
+local function buildHoe()
+	local b = Builder.new("Hoe")
+	b:cylinder(0.026, 0.74, Vector3.new(0, 0, 0.37), nil, "wood")
+	b:cube(Vector3.new(0.13, 0.062, 0.062), Vector3.new(0.035, 0, 0.745), nil, "iron")
+	b:wedge(Vector3.new(0.29, 0.09, 0.056), Vector3.new(0.15, 0, 0.742), nil, "steel")
+	b:cylinder(0.036, 0.085, Vector3.new(0, 0, 0.742), Vector3.new(0, math.pi / 2, 0), "iron")
+	return b:finish()
+end
+
+---Build shears with two blades and two loops.
+---@return Model
+local function buildShears()
+	local b = Builder.new("Shears")
+	b:upwardBlade(0.06, 0.24, 0.012, Vector3.new(-0.022, 0, 0.45), Vector3.new(0, 0, 0.20), "steel")
+	b:upwardBlade(0.06, 0.24, 0.012, Vector3.new(0.022, 0, 0.45), Vector3.new(0, math.pi, -0.20), "steel")
+	b:cylinder(0.022, 0.05, Vector3.new(0, 0, 0.345), Vector3.new(math.pi / 2, 0, 0), "brass")
+	b:ring(0.055, 0.016, Vector3.new(-0.045, 0, 0.235), Vector3.new(math.pi / 2, 0, 0), "iron")
+	b:ring(0.055, 0.016, Vector3.new(0.045, 0, 0.235), Vector3.new(math.pi / 2, 0, 0), "iron")
+	return b:finish()
+end
+
+---Build a hammer with a head and a claw.
+---@return Model
+local function buildHammer()
+	local b = Builder.new("Hammer")
+	b:cylinder(0.026, 0.58, Vector3.new(0, 0, 0.29), nil, "wood")
+	b:cube(Vector3.new(0.09, 0.22, 0.09), Vector3.new(0, 0, 0.58), nil, "steel")
+	b:cylinder(0.045, 0.11, Vector3.new(0, 0.15, 0.60), Vector3.new(math.pi / 2, 0, 0), "steel")
+	return b:finish()
+end
+
+---Build a chisel with a blade and a ferrule.
+---@return Model
+local function buildChisel()
+	local b = Builder.new("Chisel")
+	b:cylinder(0.030, 0.40, Vector3.new(0, 0, 0.20), nil, "darkwood")
+	b:upwardBlade(0.09, 0.19, 0.038, Vector3.new(0, 0, 0.485), nil, "steel")
+	b:cylinder(0.036, 0.045, Vector3.new(0, 0, 0.42), nil, "brass")
+	return b:finish()
+end
+
+---Build a sword with a blade, a guard and a grip.
+---@return Model
+local function buildSword()
+	local b = Builder.new("Sword")
+	b:upwardBlade(0.075, 0.62, 0.014, Vector3.new(0, 0, 0.58), nil, "steel")
+	b:cube(Vector3.new(0.20, 0.030, 0.028), Vector3.new(0, 0, 0.255), nil, "gold")
+	b:cylinder(0.020, 0.16, Vector3.new(0, 0, 0.175), nil, "darkwood")
+	b:ball(0.026, Vector3.new(0, 0, 0.085), "gold")
+	b:cylinder(0.030, 0.022, Vector3.new(0, 0, 0.258), nil, "gold")
+	return b:finish()
+end
+
+---Build a spear with a long shaft and a head.
+---@return Model
+local function buildSpear()
+	local b = Builder.new("Spear")
+	b:cylinder(0.020, 1.05, Vector3.new(0, 0, 0.525), nil, "darkwood")
+	b:upwardBlade(0.075, 0.24, 0.022, Vector3.new(0, 0, 1.15), nil, "steel")
+	b:cylinder(0.030, 0.035, Vector3.new(0, 0, 1.035), nil, "iron")
+	b:cylinder(0.026, 0.030, Vector3.new(0, 0, 0.055), nil, "iron")
+	return b:finish()
+end
+
+---Build a dagger with a short blade.
+---@return Model
+local function buildDagger()
+	local b = Builder.new("Dagger")
+	b:upwardBlade(0.060, 0.30, 0.013, Vector3.new(0, 0, 0.34), nil, "steel")
+	b:cube(Vector3.new(0.13, 0.028, 0.024), Vector3.new(0, 0, 0.175), nil, "gold")
+	b:cylinder(0.018, 0.12, Vector3.new(0, 0, 0.115), nil, "darkwood")
+	b:ball(0.024, Vector3.new(0, 0, 0.045), "gold")
+	return b:finish()
+end
+
+---Build a bow with a curved limb and a string.
+---@return Model
+local function buildBow()
+	local b = Builder.new("Bow")
+	local points = {}
+
+	for index = 1, 17 do
+		local t = (index - 1) / 16
+		points[index] = Vector3.new(-0.165 * math.sin(math.pi * t), 0, 0.10 + 0.84 * t)
+	end
+
+	b:tube(points, 0.022, "wood")
+	b:cube(Vector3.new(0.055, 0.075, 0.20), Vector3.new(-0.165, 0, 0.52), nil, "leather")
+	b:cylinder(0.028, 0.05, Vector3.new(0, 0, 0.10), nil, "brass")
+	b:cylinder(0.028, 0.05, Vector3.new(0, 0, 0.94), nil, "brass")
+	b:cylinder(0.005, 0.84, Vector3.new(0, 0, 0.52), nil, "wax")
+	return b:finish()
+end
+
+---Build a crossbow with a stock, arms and a string.
+---@return Model
+local function buildCrossbow()
+	local b = Builder.new("Crossbow")
+	b:cube(Vector3.new(0.52, 0.055, 0.075), Vector3.new(0, 0, 0.60), nil, "darkwood")
+	b:cube(Vector3.new(0.075, 0.070, 0.20), Vector3.new(-0.10, 0, 0.47), Vector3.new(0, -0.30, 0), "darkwood")
+	b:cube(Vector3.new(0.028, 0.05, 0.09), Vector3.new(-0.055, 0, 0.44), nil, "iron")
+	b:tube({ Vector3.new(0.24, 0, 0.60), Vector3.new(0.34, 0, 0.62), Vector3.new(0.40, 0, 0.66) }, 0.020, "iron")
+	b:tube({ Vector3.new(-0.24, 0, 0.60), Vector3.new(-0.34, 0, 0.62), Vector3.new(-0.40, 0, 0.66) }, 0.020, "iron")
+	b:cylinder(0.006, 0.80, Vector3.new(0.05, 0, 0.615), Vector3.new(0, math.pi / 2, 0), "wax")
+	b:cylinder(0.010, 0.30, Vector3.new(0.12, 0, 0.632), Vector3.new(0, math.pi / 2, 0), "bamboo")
+	b:upwardBlade(0.036, 0.07, 0.018, Vector3.new(0.285, 0, 0.632), Vector3.new(0, math.pi / 2, 0), "steel")
+	return b:finish()
+end
+
+---Build a shield with a rim, a face and a crest.
+---@return Model
+local function buildShield()
+	local b = Builder.new("Shield")
+	b:cube(Vector3.new(0.52, 0.05, 0.44), Vector3.new(0, 0, 0.56), nil, "wood")
+	b:wedge(Vector3.new(0.52, 0.19, 0.05), Vector3.new(0, 0, 0.245), nil, "wood")
+	b:cube(Vector3.new(0.56, 0.05, 0.03), Vector3.new(0, 0, 0.775), nil, "iron")
+	b:cube(Vector3.new(0.03, 0.05, 0.70), Vector3.new(-0.265, 0, 0.42), nil, "iron")
+	b:cube(Vector3.new(0.03, 0.05, 0.70), Vector3.new(0.265, 0, 0.42), nil, "iron")
+	b:cube(Vector3.new(0.44, 0.018, 0.34), Vector3.new(0, -0.032, 0.58), nil, "steel")
+	b:ball(0.050, Vector3.new(0, -0.055, 0.60), "steel")
+	b:wedge(Vector3.new(0.09, 0.12, 0.014), Vector3.new(0, -0.088, 0.60), Vector3.new(0, math.pi / 2, 0), "gold")
+	return b:finish()
+end
+
+---Build a trap with two jaws and teeth.
+---@return Model
+local function buildTrap()
+	local b = Builder.new("Trap")
+	b:cube(Vector3.new(0.38, 0.28, 0.03), Vector3.new(0, 0, 0.015), nil, "iron")
+	b:cube(Vector3.new(0.42, 0.32, 0.014), Vector3.new(0, 0, 0.009), nil, "slate")
+	b:cube(Vector3.new(0.30, 0.055, 0.032), Vector3.new(0, -0.090, 0.090), Vector3.new(0.55, 0, 0), "steel")
+	b:cube(Vector3.new(0.30, 0.055, 0.032), Vector3.new(0, 0.090, 0.090), Vector3.new(-0.55, 0, 0), "steel")
+	b:cylinder(0.022, 0.34, Vector3.new(0, -0.165, 0.045), Vector3.new(0, math.pi / 2, 0), "iron")
+	b:cylinder(0.022, 0.34, Vector3.new(0, 0.165, 0.045), Vector3.new(0, math.pi / 2, 0), "iron")
+
+	for index = 1, 5 do
+		local x = -0.13 + (index - 1) * 0.065
+		b:wedge(Vector3.new(0.09, 0.03, 0.03), Vector3.new(x, -0.022, 0.135), Vector3.new(0.95, 0, 0), "iron")
+		b:wedge(Vector3.new(0.09, 0.03, 0.03), Vector3.new(x, 0.022, 0.135), Vector3.new(-0.95, 0, 0), "iron")
+	end
+
+	b:cylinder(0.024, 0.10, Vector3.new(0, 0, 0.055), nil, "brass")
+	b:ring(0.050, 0.011, Vector3.new(0, 0, 0.115), Vector3.new(0, math.pi / 2, 0), "copper")
+	b:ball(0.042, Vector3.new(0, 0, 0.135), "bamboo")
+	return b:finish()
+end
+
+---Build a fishing rod with a blank, a reel and a line.
+---@return Model
+local function buildFishingRod()
+	local b = Builder.new("FishingRod")
+	b:cylinder(0.036, 0.34, Vector3.new(0, 0, 0.17), nil, "darkwood")
+	b:cylinder(0.040, 0.035, Vector3.new(0, 0, 0.335), nil, "leather")
+	b:cylinder(0.024, 0.92, Vector3.new(0.149, 0, 0.765), Vector3.new(0, 0.33, 0), "darkwood")
+	b:cylinder(0.072, 0.050, Vector3.new(0.022, 0.058, 0.400), Vector3.new(math.pi / 2, 0, 0), "brass")
+	b:cylinder(0.048, 0.056, Vector3.new(0.022, 0.058, 0.400), Vector3.new(math.pi / 2, 0, 0), "copper")
+	b:cylinder(0.030, 0.070, Vector3.new(0.018, 0.105, 0.400), nil, "darkwood")
+	b:ring(0.017, 0.0045, Vector3.new(0.134, 0, 0.72), Vector3.new(0, 0.33, 0), "charcoal")
+	b:ring(0.017, 0.0045, Vector3.new(0.202, 0, 0.92), Vector3.new(0, 0.33, 0), "charcoal")
+	b:ring(0.017, 0.0045, Vector3.new(0.257, 0, 1.08), Vector3.new(0, 0.33, 0), "charcoal")
+	b:tube({ Vector3.new(0.294, 0, 1.185), Vector3.new(0.330, 0.012, 0.980), Vector3.new(0.340, 0, 0.790) }, 0.004, "charcoal")
+	b:tube({ Vector3.new(0.340, 0, 0.790), Vector3.new(0.363, 0, 0.758), Vector3.new(0.343, 0, 0.732), Vector3.new(0.317, 0, 0.744) }, 0.0045, "steel")
+	return b:finish()
+end
+
+---Build a bucket with a rim and a handle.
+---@return Model
+local function buildBucket()
+	local b = Builder.new("Bucket")
+	b:cylinder(0.130, 0.22, Vector3.new(0, 0, 0.11), nil, "steel")
+	b:ring(0.145, 0.016, Vector3.new(0, 0, 0.22), nil, "iron")
+	b:cylinder(0.112, 0.02, Vector3.new(0, 0, 0.012), nil, "iron")
+	b:tube({
+		Vector3.new(0.145, 0, 0.22), Vector3.new(0.130, 0, 0.33),
+		Vector3.new(0.070, 0, 0.40), Vector3.new(0, 0, 0.415),
+		Vector3.new(-0.070, 0, 0.40), Vector3.new(-0.130, 0, 0.33),
+		Vector3.new(-0.145, 0, 0.22),
+	}, 0.012, "iron")
+	return b:finish()
+end
+
+---Build a bottle with a body, a neck and a cork.
+---@return Model
+local function buildBottle()
+	local b = Builder.new("Bottle")
+	b:cylinder(0.075, 0.26, Vector3.new(0, 0, 0.13), nil, "glass")
+	b:cylinder(0.032, 0.12, Vector3.new(0, 0, 0.32), nil, "glass")
+	b:cylinder(0.028, 0.045, Vector3.new(0, 0, 0.395), nil, "bamboo")
+	b:ring(0.034, 0.008, Vector3.new(0, 0, 0.355), nil, "iron")
+	b:cylinder(0.068, 0.17, Vector3.new(0, 0, 0.085), nil, "water")
+	b:cylinder(0.077, 0.075, Vector3.new(0, 0, 0.135), nil, "paper")
+	return b:finish()
+end
+
+---Build a torch with a wrapped head and a flame.
+---@return Model
+local function buildTorch()
+	local b = Builder.new("Torch")
+	b:cylinder(0.032, 0.62, Vector3.new(0, 0, 0.31), nil, "darkwood")
+	b:ring(0.040, 0.011, Vector3.new(0, 0, 0.60), nil, "rope")
+	b:ring(0.040, 0.011, Vector3.new(0, 0, 0.63), nil, "rope")
+	b:ring(0.040, 0.011, Vector3.new(0, 0, 0.66), nil, "rope")
+	b:cylinder(0.045, 0.13, Vector3.new(0, 0, 0.70), nil, "charcoal")
+	b:ring(0.047, 0.010, Vector3.new(0, 0, 0.735), nil, "iron")
+	b:upwardBlade(0.080, 0.16, 0.080, Vector3.new(0, 0, 0.83), Vector3.new(0, math.pi / 4, 0), "flame")
+	b:ball(0.028, Vector3.new(0, 0, 0.80), "ember")
+	return b:finish()
+end
+
+---Build a lantern with a cage and a flame.
+---@return Model
+local function buildLantern()
+	local b = Builder.new("Lantern")
+	b:cylinder(0.090, 0.045, Vector3.new(0, 0, 0.022), nil, "iron")
+	b:cylinder(0.090, 0.045, Vector3.new(0, 0, 0.315), nil, "iron")
+	b:cylinder(0.070, 0.045, Vector3.new(0, 0, 0.355), nil, "iron")
+	b:cylinder(0.062, 0.235, Vector3.new(0, 0, 0.165), nil, "glass")
+	b:ball(0.032, Vector3.new(0, 0, 0.150), "flame")
+	b:ring(0.045, 0.010, Vector3.new(0, 0, 0.400), nil, "iron")
+	b:cylinder(0.020, 0.050, Vector3.new(0, 0, 0.075), nil, "iron")
+	return b:finish()
+end
+
+---Build a lantern that holds a crystal.
+---@return Model
+local function buildMemoryLantern()
+	local b = Builder.new("MemoryLantern")
+	b:cylinder(0.090, 0.045, Vector3.new(0, 0, 0.022), nil, "iron")
+	b:cylinder(0.090, 0.045, Vector3.new(0, 0, 0.315), nil, "iron")
+	b:cylinder(0.070, 0.045, Vector3.new(0, 0, 0.355), nil, "iron")
+	b:cylinder(0.062, 0.235, Vector3.new(0, 0, 0.165), nil, "glass")
+	b:upwardBlade(0.075, 0.16, 0.075, Vector3.new(0, 0, 0.155), Vector3.new(0, math.pi / 4, 0), "crystal")
+	b:ball(0.030, Vector3.new(0, 0, 0.130), "glow")
+	b:ring(0.045, 0.010, Vector3.new(0, 0, 0.400), nil, "gold")
+	return b:finish()
+end
+
+---Build a flint striker with a bar and a piece of flint.
+---@return Model
+local function buildFlintStriker()
+	local b = Builder.new("FlintStriker")
+	b:cube(Vector3.new(0.062, 0.22, 0.022), Vector3.new(-0.030, -0.075, 0.011), Vector3.new(0, 0, 0.32), "steel")
+	b:cube(Vector3.new(0.024, 0.22, 0.040), Vector3.new(-0.058, -0.075, 0.020), Vector3.new(0, 0, 0.32), "iron")
+	b:cylinder(0.030, 0.095, Vector3.new(0.010, -0.170, 0.015), Vector3.new(math.pi / 2, 0, 0.32), "darkwood")
+	b:cylinder(0.032, 0.090, Vector3.new(0.130, 0.055, 0.045), nil, "darkwood")
+	b:ring(0.033, 0.008, Vector3.new(0.130, 0.055, 0.082), nil, "copper")
+	b:ball(0.062, Vector3.new(0.130, 0.055, 0.115), "slate")
+	b:ball(0.028, Vector3.new(0.185, 0.020, 0.100), "slate")
+	b:ball(0.046, Vector3.new(0.130, 0.055, 0.088), "sack")
+	return b:finish()
+end
+
+---Build a compass with a case and a needle.
+---@return Model
+local function buildCompass()
+	local b = Builder.new("Compass")
+	b:cylinder(0.115, 0.035, Vector3.new(0, 0, 0.018), nil, "brass")
+	b:cylinder(0.098, 0.006, Vector3.new(0, 0, 0.039), nil, "paper")
+	b:ring(0.115, 0.014, Vector3.new(0, 0, 0.038), nil, "brass")
+	b:wedge(Vector3.new(0.116, 0.032, 0.008), Vector3.new(0, 0, 0.046), Vector3.new(0, math.pi / 2, 0), "steel")
+	b:cylinder(0.010, 0.020, Vector3.new(0, 0, 0.050), nil, "gold")
+	return b:finish()
+end
+
+---Build a map that is rolled at both edges.
+---@return Model
+local function buildMap()
+	local b = Builder.new("Map")
+	b:cube(Vector3.new(0.24, 0.012, 0.30), Vector3.new(-0.122, 0.040, 0.155), Vector3.new(0, 0.30, 0), "paper")
+	b:cube(Vector3.new(0.25, 0.012, 0.30), Vector3.new(0, 0, 0.155), nil, "paper")
+	b:cube(Vector3.new(0.24, 0.012, 0.30), Vector3.new(0.122, -0.040, 0.155), Vector3.new(0, -0.30, 0), "paper")
+
+	for index = 1, 4 do
+		b:cube(Vector3.new(0.16, 0.004, 0.010), Vector3.new(0, 0, 0.235 - (index - 1) * 0.045), Vector3.new(0, 0, 0.10 * (index - 1)), "crayon2")
+	end
+
+	b:cylinder(0.030, 0.30, Vector3.new(-0.238, 0.083, 0.150), Vector3.new(math.pi / 2, 0, 0), "paper")
+	b:cylinder(0.030, 0.30, Vector3.new(0.238, -0.083, 0.150), Vector3.new(math.pi / 2, 0, 0), "paper")
+	b:cube(Vector3.new(0.030, 0.070, 0.050), Vector3.new(0, -0.075, 0.305), nil, "brass")
+	return b:finish()
+end
+
+---Build a clock with a face and hands.
+---@return Model
+local function buildClock()
+	local b = Builder.new("Clock")
+	b:cylinder(0.135, 0.055, Vector3.new(0, 0, 0.028), nil, "darkwood")
+	b:cylinder(0.118, 0.008, Vector3.new(0, 0, 0.058), nil, "paper")
+	b:ring(0.128, 0.014, Vector3.new(0, 0, 0.056), nil, "brass")
+	b:cube(Vector3.new(0.012, 0.008, 0.085), Vector3.new(0, 0, 0.075), Vector3.new(0, 0, 0.6), "charcoal")
+	b:cube(Vector3.new(0.012, 0.008, 0.060), Vector3.new(0, 0, 0.068), Vector3.new(0, 0, -0.9), "charcoal")
+	b:cylinder(0.010, 0.020, Vector3.new(0, 0, 0.066), nil, "gold")
+	return b:finish()
+end
+
+---Build a coil of rope.
+---@return Model
+local function buildRope()
+	local b = Builder.new("Rope")
+
+	for index = 1, 4 do
+		b:ring(0.185 - (index - 1) * 0.030, 0.021, Vector3.new(0, 0, 0.022 + (index - 1) * 0.036), nil, "rope")
+	end
+
+	b:tube({
+		Vector3.new(0.17, 0.02, 0.14), Vector3.new(0.26, 0.05, 0.09),
+		Vector3.new(0.30, 0.02, 0.02), Vector3.new(0.24, -0.06, 0.02),
+	}, 0.020, "rope")
+	b:ring(0.040, 0.009, Vector3.new(-0.195, 0, 0.145), Vector3.new(math.pi / 2, 0, 0), "iron")
+	return b:finish()
+end
+
+---Build a grapple with three prongs and a rope.
+---@return Model
+local function buildGrapple()
+	local b = Builder.new("Grapple")
+	b:cylinder(0.028, 0.34, Vector3.new(0, 0, 0.17), nil, "iron")
+	b:ring(0.055, 0.014, Vector3.new(0, 0, 0.355), Vector3.new(math.pi / 2, 0, 0), "iron")
+
+	for index = 1, 3 do
+		local angle = (index - 1) / 3 * math.pi * 2
+		local direction = Vector3.new(math.cos(angle), math.sin(angle), 0)
+		local points = {}
+
+		for step = 1, 6 do
+			local t = (step - 1) / 5
+			points[step] = Vector3.new(0, 0, 0.33) + direction * (0.19 * t) + Vector3.new(0, 0, 0.10 * t - 0.13 * t * t)
+		end
+
+		b:tube(points, 0.018, "iron")
+		b:upwardBlade(0.034, 0.06, 0.034, points[6], Vector3.new(0, math.pi / 2, angle), "steel")
+	end
+
+	for index = 1, 4 do
+		b:ring(0.13 - (index - 1) * 0.016, 0.019, Vector3.new(0, 0, 0.06 + (index - 1) * 0.032), nil, "rope")
+	end
+
+	return b:finish()
+end
+
+---Build a backpack with a flap, straps and a roll.
+---@return Model
+local function buildBackpack()
+	local b = Builder.new("Backpack")
+	b:cube(Vector3.new(0.34, 0.22, 0.40), Vector3.new(0, 0, 0.20), nil, "leather")
+	b:cube(Vector3.new(0.36, 0.24, 0.10), Vector3.new(0, 0, 0.42), Vector3.new(0, 0, 0.04), "darkleather")
+	b:cylinder(0.055, 0.34, Vector3.new(0, 0, 0.505), Vector3.new(0, math.pi / 2, 0.04), "cloth")
+	b:cube(Vector3.new(0.20, 0.10, 0.14), Vector3.new(0, -0.14, 0.14), nil, "darkleather")
+	b:cube(Vector3.new(0.055, 0.020, 0.045), Vector3.new(0, -0.192, 0.16), nil, "brass")
+	b:tube({ Vector3.new(-0.12, 0.10, 0.38), Vector3.new(-0.17, 0.13, 0.22), Vector3.new(-0.15, 0.10, 0.06) }, 0.022, "darkleather")
+	b:tube({ Vector3.new(0.12, 0.10, 0.38), Vector3.new(0.17, 0.13, 0.22), Vector3.new(0.15, 0.10, 0.06) }, 0.022, "darkleather")
+	return b:finish()
+end
+
+---Build a tool belt with pouches.
+---@return Model
+local function buildToolBelt()
+	local b = Builder.new("ToolBelt")
+	b:ring(0.30, 0.035, Vector3.new(0, 0, 0.30), Vector3.new(math.pi / 2, 0, 0), "leather")
+	b:cube(Vector3.new(0.11, 0.09, 0.20), Vector3.new(-0.16, -0.24, 0.16), nil, "leather")
+	b:cube(Vector3.new(0.13, 0.09, 0.16), Vector3.new(0.02, -0.27, 0.14), nil, "darkleather")
+	b:cube(Vector3.new(0.09, 0.09, 0.24), Vector3.new(0.18, -0.20, 0.18), nil, "leather")
+	b:cube(Vector3.new(0.055, 0.020, 0.045), Vector3.new(0.06, -0.26, 0.24), nil, "brass")
+	b:cylinder(0.030, 0.18, Vector3.new(0.21, -0.16, 0.36), Vector3.new(0.25, 0, 0.12), "steel")
+	return b:finish()
+end
+
+---Build a paint brush with a handle and bristles.
+---@return Model
+local function buildPaintBrush()
+	local b = Builder.new("PaintBrush")
+	b:cylinder(0.028, 0.26, Vector3.new(0, 0, 0.13), nil, "wood")
+	b:cylinder(0.034, 0.075, Vector3.new(0, 0, 0.29), nil, "steel")
+	b:upwardBlade(0.060, 0.12, 0.060, Vector3.new(0, 0, 0.38), nil, "crayon")
+	b:cylinder(0.010, 0.025, Vector3.new(0, 0, 0.445), nil, "crayon2")
+	return b:finish()
+end
+
+---Build a saw with a blade, teeth and a wooden handle.
+---@return Model
+local function buildSaw()
+	local b = Builder.new("Saw")
+	b:cube(Vector3.new(0.46, 0.012, 0.085), Vector3.new(0.23, 0, 0.045), nil, "steel")
+
+	-- The teeth along the lower edge.
+	for index = 1, 16 do
+		local x = 0.03 + (index - 1) * (0.43 / 16)
+		b:wedge(Vector3.new(0.022, 0.011, 0.030), Vector3.new(x, 0, 0.022), Vector3.new(0, math.pi / 2, 0), "steel")
+	end
+
+	b:cube(Vector3.new(0.07, 0.05, 0.09), Vector3.new(-0.02, 0, 0.090), nil, "darkwood")
+	b:ring(0.065, 0.022, Vector3.new(-0.10, 0, 0.090), Vector3.new(math.pi / 2, 0, 0), "darkwood")
+	return b:finish()
+end
+
+---Build an anvil hammer with a horn and a face.
+---@return Model
+local function buildAnvilHammer()
+	local b = Builder.new("AnvilHammer")
+	b:cylinder(0.040, 0.70, Vector3.new(0, 0, 0.35), nil, "darkwood")
+	b:cube(Vector3.new(0.15, 0.30, 0.15), Vector3.new(0, 0, 0.76), nil, "steel")
+	b:cylinder(0.075, 0.20, Vector3.new(0, 0.24, 0.76), Vector3.new(-math.pi / 2, 0, 0), "steel")
+	b:cube(Vector3.new(0.155, 0.045, 0.155), Vector3.new(0, -0.16, 0.76), nil, "iron")
+	b:cylinder(0.050, 0.05, Vector3.new(0, 0, 0.665), nil, "brass")
+	return b:finish()
+end
+
+---Build a wrench with an open jaw and a ring.
+---@return Model
+local function buildWrench()
+	local b = Builder.new("Wrench")
+	b:cube(Vector3.new(0.055, 0.022, 0.34), Vector3.new(0, 0, 0.40), nil, "steel")
+	b:cube(Vector3.new(0.05, 0.022, 0.075), Vector3.new(0.035, 0, 0.585), Vector3.new(0, -0.25, 0), "steel")
+	b:cube(Vector3.new(0.05, 0.022, 0.075), Vector3.new(-0.035, 0, 0.585), Vector3.new(0, 0.25, 0), "steel")
+	b:ring(0.045, 0.018, Vector3.new(0, 0, 0.215), Vector3.new(math.pi / 2, 0, 0), "steel")
+	return b:finish()
+end
+
+---Build an enchanting crystal on a runed base.
+---@return Model
+local function buildEnchantingCrystal()
+	local b = Builder.new("EnchantingCrystal")
+	b:cylinder(0.150, 0.045, Vector3.new(0, 0, 0.022), nil, "slate")
+	b:cylinder(0.115, 0.040, Vector3.new(0, 0, 0.062), nil, "stone")
+	b:ring(0.150, 0.012, Vector3.new(0, 0, 0.040), nil, "iron")
+
+	for index = 1, 6 do
+		local angle = (index - 1) / 6 * math.pi * 2
+		b:cube(Vector3.new(0.030, 0.012, 0.008), Vector3.new(math.cos(angle) * 0.125, math.sin(angle) * 0.125, 0.046), Vector3.new(0, 0, angle), "glow")
+	end
+
+	b:ball(0.135, Vector3.new(0, 0, 0.245), "crystal")
+
+	for index = 1, 5 do
+		local angle = (index - 1) / 5 * math.pi * 2 + 0.4
+		b:upwardBlade(0.084, 0.20, 0.084, Vector3.new(math.cos(angle) * 0.10, math.sin(angle) * 0.10, 0.16), Vector3.new(math.sin(angle) * 0.35, -math.cos(angle) * 0.35, 0), "crystal")
+	end
+
+	return b:finish()
+end
+
+---Build a watering can with a spout and a rose.
+---@return Model
+local function buildWateringCan()
+	local b = Builder.new("WateringCan")
+	b:cylinder(0.115, 0.24, Vector3.new(0, 0, 0.12), nil, "copper")
+	b:cylinder(0.115, 0.02, Vector3.new(0, 0, 0.245), nil, "copper")
+	b:cylinder(0.050, 0.05, Vector3.new(0, 0, 0.275), nil, "copper")
+	b:cylinder(0.034, 0.33, Vector3.new(0.211, 0, 0.258), Vector3.new(0, 0.95, 0), "copper")
+	b:cylinder(0.050, 0.05, Vector3.new(0.298, 0, 0.391), Vector3.new(0, 0.95, 0), "copper")
+
+	for index = 1, 6 do
+		local angle = (index - 1) / 6 * math.pi * 2
+		b:cylinder(0.007, 0.020, Vector3.new(0.310, math.cos(angle) * 0.026, 0.409 + math.sin(angle) * 0.026), Vector3.new(0, 0.95, 0), "charcoal")
+	end
+
+	b:tube({
+		Vector3.new(0.12, 0, 0.26), Vector3.new(0.06, 0, 0.36),
+		Vector3.new(-0.06, 0, 0.36), Vector3.new(-0.12, 0, 0.26),
+	}, 0.016, "copper")
+	return b:finish()
+end
+
+---Build a seed pouch that is tied at the top.
+---@return Model
+local function buildSeedPouch()
+	local b = Builder.new("SeedPouch")
+	b:ball(0.135, Vector3.new(0, 0, 0.135), "sack")
+	b:cylinder(0.060, 0.075, Vector3.new(0, 0, 0.275), nil, "sack")
+	b:ring(0.048, 0.011, Vector3.new(0, 0, 0.285), nil, "leather")
+	b:cube(Vector3.new(0.045, 0.014, 0.034), Vector3.new(0.050, 0, 0.285), nil, "brass")
+	b:tube({ Vector3.new(0.03, 0, 0.29), Vector3.new(0.075, 0.02, 0.245), Vector3.new(0.09, -0.02, 0.185) }, 0.009, "leather")
+
+	for index = 1, 4 do
+		local angle = (index - 1) / 4 * math.pi * 2
+		b:ball(0.022, Vector3.new(math.cos(angle) * 0.022, math.sin(angle) * 0.022, 0.318), "bamboo")
+	end
+
+	return b:finish()
+end
+
+---Build a sack of ash with a scoop next to it.
+---@return Model
+local function buildAshFertilizer()
+	local b = Builder.new("AshFertilizer")
+	b:cube(Vector3.new(0.32, 0.26, 0.30), Vector3.new(0, 0, 0.15), nil, "sack")
+	b:cube(Vector3.new(0.30, 0.24, 0.07), Vector3.new(0, 0, 0.31), Vector3.new(0, 0, 0.05), "sack")
+	b:cylinder(0.055, 0.035, Vector3.new(0, 0, 0.325), nil, "rope")
+	b:ball(0.115, Vector3.new(0, 0, 0.345), "ash")
+
+	for index = 1, 5 do
+		local angle = (index - 1) / 5 * math.pi * 2
+		b:ball(0.028, Vector3.new(math.cos(angle) * 0.06, math.sin(angle) * 0.06, 0.362), "ash")
+	end
+
+	b:cube(Vector3.new(0.115, 0.090, 0.018), Vector3.new(0.235, -0.130, 0.010), Vector3.new(0, 0, -0.40), "iron")
+	b:cube(Vector3.new(0.020, 0.090, 0.032), Vector3.new(0.290, -0.110, 0.020), Vector3.new(0, 0, -0.40), "iron")
+	b:cylinder(0.017, 0.13, Vector3.new(0.135, -0.165, 0.017), Vector3.new(math.pi / 2, 0, 0.60), "wood")
+	b:ring(0.022, 0.007, Vector3.new(0.168, -0.145, 0.017), Vector3.new(math.pi / 2, 0, 0.60), "copper")
+	return b:finish()
+end
+
+---Build a cooking knife with a bolster and a handle.
+---@return Model
+local function buildCookingKnife()
+	local b = Builder.new("CookingKnife")
+	b:upwardBlade(0.055, 0.26, 0.010, Vector3.new(0, 0, 0.32), nil, "steel")
+	b:cube(Vector3.new(0.050, 0.030, 0.055), Vector3.new(0, 0, 0.175), nil, "iron")
+	b:cylinder(0.020, 0.16, Vector3.new(0, 0, 0.075), nil, "darkwood")
+	b:ball(0.022, Vector3.new(0, 0, 0.005), "iron")
+	return b:finish()
+end
+
+---Build a cooking pot with a lid and two handles.
+---@return Model
+local function buildCookingPot()
+	local b = Builder.new("CookingPot")
+	b:cylinder(0.165, 0.20, Vector3.new(0, 0, 0.10), nil, "iron")
+	b:ring(0.165, 0.018, Vector3.new(0, 0, 0.20), nil, "iron")
+	b:cylinder(0.150, 0.022, Vector3.new(0, 0, 0.012), nil, "iron")
+	b:cylinder(0.170, 0.022, Vector3.new(0.30, 0.10, 0.012), nil, "iron")
+	b:ball(0.030, Vector3.new(0.30, 0.10, 0.042), "brass")
+	b:tube({ Vector3.new(0.165, 0, 0.15), Vector3.new(0.24, 0, 0.15), Vector3.new(0.24, 0, 0.07), Vector3.new(0.165, 0, 0.07) }, 0.016, "iron")
+	b:tube({ Vector3.new(-0.165, 0, 0.15), Vector3.new(-0.24, 0, 0.15), Vector3.new(-0.24, 0, 0.07), Vector3.new(-0.165, 0, 0.07) }, 0.016, "iron")
+	return b:finish()
+end
+
+---Build a drying rack with herbs on it.
+---@return Model
+local function buildDryingRack()
+	local b = Builder.new("DryingRack")
+
+	for _, x in ipairs({ -0.22, 0.22 }) do
+		for _, z in ipairs({ -0.16, 0.16 }) do
+			b:cylinder(0.022, 0.62, Vector3.new(x, z, 0.31), nil, "wood")
+		end
+	end
+
+	b:cube(Vector3.new(0.50, 0.035, 0.035), Vector3.new(0, -0.16, 0.60), nil, "wood")
+	b:cube(Vector3.new(0.50, 0.035, 0.035), Vector3.new(0, 0.16, 0.60), nil, "wood")
+	b:cube(Vector3.new(0.035, 0.36, 0.035), Vector3.new(-0.22, 0, 0.60), nil, "wood")
+	b:cube(Vector3.new(0.035, 0.36, 0.035), Vector3.new(0.22, 0, 0.60), nil, "wood")
+
+	-- The hooks that the herbs hang on.
+	for index = 1, 4 do
+		local x = -0.15 + (index - 1) * 0.10
+		b:ring(0.026, 0.006, Vector3.new(x, -0.16, 0.575), Vector3.new(math.pi / 2, 0, 0), "iron")
+		b:ring(0.026, 0.006, Vector3.new(x, 0.16, 0.575), Vector3.new(math.pi / 2, 0, 0), "iron")
+	end
+
+	for index = 1, 4 do
+		local x = -0.15 + (index - 1) * 0.10
+		b:cylinder(0.006, 0.09, Vector3.new(x, -0.16, 0.535), nil, "rope")
+		b:cube(Vector3.new(0.055, 0.030, 0.11), Vector3.new(x, -0.16, 0.44), nil, "cloth")
+		b:cylinder(0.006, 0.09, Vector3.new(x, 0.16, 0.535), nil, "rope")
+		b:cube(Vector3.new(0.055, 0.030, 0.11), Vector3.new(x, 0.16, 0.44), nil, "cloth")
+	end
+
+	return b:finish()
+end
+
+---Build a stack of lead ingots.
+---@return Model
+local function buildLead()
+	local b = Builder.new("Lead")
+
+	for index = 1, 3 do
+		local twist = 0.0
+		if index == 2 then
+			twist = 0.10
+		elseif index == 3 then
+			twist = -0.07
+		end
+		b:cube(Vector3.new(0.25, 0.19, 0.09), Vector3.new(0, 0, 0.045 + (index - 1) * 0.088), Vector3.new(0, 0, twist), "lead")
+	end
+
+	b:cylinder(0.050, 0.010, Vector3.new(0, 0, 0.272), nil, "darkleather")
+	b:cylinder(0.064, 0.006, Vector3.new(0, 0, 0.268), nil, "lead")
+	return b:finish()
+end
+
+---Build a name tag that hangs on a string.
+---@return Model
+local function buildNameTag()
+	local b = Builder.new("NameTag")
+	b:cube(Vector3.new(0.21, 0.014, 0.15), Vector3.new(0, 0, 0.22), nil, "brass")
+	b:cylinder(0.014, 0.03, Vector3.new(0, 0, 0.285), nil, "charcoal")
+	b:ring(0.022, 0.006, Vector3.new(0, 0, 0.305), Vector3.new(math.pi / 2, 0, 0), "brass")
+	b:tube({ Vector3.new(0, 0, 0.31), Vector3.new(0.05, 0.02, 0.38), Vector3.new(0.02, -0.02, 0.44) }, 0.007, "rope")
+
+	for index = 1, 3 do
+		b:cube(Vector3.new(0.11, 0.004, 0.010), Vector3.new(0, -0.010, 0.235 - (index - 1) * 0.030), nil, "charcoal")
+	end
+
+	return b:finish()
+end
+
+---Build a drawing of a house under a sun.
+---@return Model
+local function buildChildsDrawing()
+	local b = Builder.new("ChildsDrawing")
+	b:cube(Vector3.new(0.34, 0.008, 0.44), Vector3.new(0, 0, 0.22), Vector3.new(0.03, 0.02, 0.02), "paper")
+	b:cube(Vector3.new(0.34, 0.008, 0.06), Vector3.new(0, 0.012, 0.05), Vector3.new(-0.12, 0, 0), "paper")
+	b:cylinder(0.018, 0.030, Vector3.new(0, -0.010, 0.415), Vector3.new(math.pi / 2, 0, 0), "brass")
+	b:ball(0.028, Vector3.new(0.085, -0.008, 0.36), "crayon3")
+
+	for index = 1, 6 do
+		local angle = (index - 1) / 6 * math.pi * 2
+		b:cube(Vector3.new(0.010, 0.004, 0.045), Vector3.new(0.085 + math.cos(angle) * 0.045, -0.008, 0.36 + math.sin(angle) * 0.045), Vector3.new(0, -angle, 0), "crayon3")
+	end
+
+	b:cube(Vector3.new(0.30, 0.004, 0.030), Vector3.new(0, -0.008, 0.13), nil, "crayon2")
+
+	for index = 1, 3 do
+		b:cube(Vector3.new(0.05, 0.004, 0.05), Vector3.new(-0.09 + (index - 1) * 0.07, -0.008, 0.175), nil, "crayon")
+	end
+
+	b:cube(Vector3.new(0.016, 0.004, 0.06), Vector3.new(0.12, -0.008, 0.19), nil, "crayon")
+	b:ball(0.016, Vector3.new(0.12, -0.008, 0.232), "crayon")
+	return b:finish()
+end
+
+---Build the bell that keeps the memory of the set.
+---@return Model
+local function buildKeeperBell()
+	local b = Builder.new("KeeperBell")
+	b:cylinder(0.115, 0.050, Vector3.new(0, 0, 0.145), nil, "iron")
+	b:cylinder(0.095, 0.050, Vector3.new(0, 0, 0.190), nil, "iron")
+	b:cylinder(0.072, 0.050, Vector3.new(0, 0, 0.235), nil, "iron")
+	b:ring(0.112, 0.020, Vector3.new(0, 0, 0.122), nil, "iron")
+	b:ring(0.100, 0.011, Vector3.new(0, 0, 0.160), nil, "brass")
+	b:ball(0.042, Vector3.new(0, 0, 0.278), "iron")
+	b:ring(0.030, 0.011, Vector3.new(0, 0, 0.325), Vector3.new(math.pi / 2, 0, 0), "iron")
+	b:ball(0.028, Vector3.new(0, 0, 0.075), "iron")
+	return b:finish()
+end
+
+-- The builder of every prop, by name.
+builders.Pickaxe = buildPickaxe
+builders.Axe = buildAxe
+builders.Shovel = buildShovel
+builders.Hoe = buildHoe
+builders.Shears = buildShears
+builders.Hammer = buildHammer
+builders.Chisel = buildChisel
+builders.Sword = buildSword
+builders.Spear = buildSpear
+builders.Dagger = buildDagger
+builders.Bow = buildBow
+builders.Crossbow = buildCrossbow
+builders.Shield = buildShield
+builders.Trap = buildTrap
+builders.FishingRod = buildFishingRod
+builders.Bucket = buildBucket
+builders.Bottle = buildBottle
+builders.Torch = buildTorch
+builders.Lantern = buildLantern
+builders.MemoryLantern = buildMemoryLantern
+builders.FlintStriker = buildFlintStriker
+builders.Compass = buildCompass
+builders.Map = buildMap
+builders.Clock = buildClock
+builders.Rope = buildRope
+builders.Grapple = buildGrapple
+builders.Backpack = buildBackpack
+builders.ToolBelt = buildToolBelt
+builders.PaintBrush = buildPaintBrush
+builders.AnvilHammer = buildAnvilHammer
+builders.Saw = buildSaw
+builders.Wrench = buildWrench
+builders.EnchantingCrystal = buildEnchantingCrystal
+builders.WateringCan = buildWateringCan
+builders.SeedPouch = buildSeedPouch
+builders.AshFertilizer = buildAshFertilizer
+builders.CookingKnife = buildCookingKnife
+builders.CookingPot = buildCookingPot
+builders.DryingRack = buildDryingRack
+builders.Lead = buildLead
+builders.NameTag = buildNameTag
+builders.ChildsDrawing = buildChildsDrawing
+builders.KeeperBell = buildKeeperBell
+
+-- ============================================================
+-- 03_Layout.lua
+-- ============================================================
+
+-- ============================================================================================
+-- The layout of the set and the functions that are given to the user.
+-- ============================================================================================
+
+---The name of every prop, in the order they are shown.
+PropSet.items = ITEM_ORDER
+
+---The versions every prop is built in.
+PropSet.variants = VARIANTS
+
+---Build one prop in one version.
+---@param name string
+---@param variant string | nil
+---@return Model
+function PropSet.buildProp(name, variant)
+	local builder = builders[name]
+
+	if not builder then
+		warn("No prop called " .. tostring(name))
+		return nil
+	end
+
+	-- The metal of the working end is swapped while a version is built, the
+	-- rest of the prop keeps the materials it has.
+	materialOverride = {}
+
+	if variant and variant ~= "" then
+		local entry = MATERIALS[variant:lower()]
+
+		if entry then
+			for _, key in ipairs(METAL_KEYS) do
+				materialOverride[key] = variant:lower()
+			end
+		end
+	end
+
+	local model = builder()
+	model.Name = variant and variant ~= "" and (name .. "_" .. variant) or name
+	return model
+end
+
+---Put a name next to a prop so it can be told apart.
+---@param model Model
+---@param text string
+local function addLabel(model, text)
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "Label"
+	billboard.Size = UDim2.fromOffset(160, 20)
+	billboard.StudsOffset = Vector3.new(0, 2.4, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 120
+	billboard.Parent = model
+
+	local textLabel = Instance.new("TextLabel")
+	textLabel.Size = UDim2.fromScale(1, 1)
+	textLabel.BackgroundTransparency = 1
+	textLabel.Font = Enum.Font.GothamBold
+	textLabel.TextSize = 13
+	textLabel.TextColor3 = Color3.fromRGB(235, 238, 248)
+	textLabel.TextStrokeColor3 = Color3.fromRGB(12, 13, 18)
+	textLabel.TextStrokeTransparency = 0.35
+	textLabel.Text = text
+	textLabel.Parent = billboard
+end
+
+---Build the whole set as a grid of props.
+---@param options table | nil
+---@return Folder
+function PropSet.build(options)
+	options = options or {}
+
+	local withVariants = options.variants
+	if withVariants == nil then
+		withVariants = true
+	end
+
+	local spacing = options.spacing or SPACING
+	local columns = options.columns or COLUMNS
+	local origin = options.origin or Vector3.new(0, 0, 0)
+	local labels = options.labels
+	if labels == nil then
+		labels = true
+	end
+
+	PropSet.clear()
+	local root = PropSet.getRoot()
+	local slot = 0
+
+	for _, name in ipairs(ITEM_ORDER) do
+		local versions = { "" }
+
+		if withVariants then
+			versions = { "", "Wood", "Stone", "Crystal" }
+		end
+
+		for _, variant in ipairs(versions) do
+			local model = PropSet.buildProp(name, variant)
+
+			if model then
+				local column = slot % columns
+				local row = math.floor(slot / columns)
+				model.CFrame = CFrame.new(origin + Vector3.new(column * spacing, 0, row * spacing))
+				model.Parent = root
+
+				if labels then
+					addLabel(model, variant ~= "" and (name .. " " .. variant:lower()) or name)
+				end
+			end
+
+			slot = slot + 1
+		end
+	end
+
+	return root
+end
+
+---Build one prop in front of the player.
+---@param name string
+---@param variant string | nil
+---@return Model
+function PropSet.spawn(name, variant)
+	local model = PropSet.buildProp(name, variant)
+
+	if not model then
+		return nil
+	end
+
+	local playersService = game:GetService("Players")
+	local localPlayer = playersService.LocalPlayer
+	local character = localPlayer and localPlayer.Character
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	local position = rootPart and (rootPart.Position + rootPart.CFrame.LookVector * 6) or Vector3.new(0, 5, 0)
+
+	model.CFrame = CFrame.new(position)
+	model.Parent = PropSet.getRoot()
+	return model
+end
+
+---Give the set to the executor so it can be used again later.
+shared.PropSet = PropSet
+
+if getgenv then
+	getgenv().PropSet = PropSet
+end
+
+-- ============================================================
+-- 99_Bootstrap.lua
+-- ============================================================
+
+-- ============================================================================================
+-- The entry point.
+-- ============================================================================================
+
+---This is called when the script fails.
+---@param error string
+local function onInitializeError(error)
+	warn("Failed to build the prop set.")
+	warn(error)
+	warn(debug.traceback())
+	PropSet.detach()
+end
+
+---Build the set and make it ready to use.
+local function initializeScript()
+	-- The old instance is removed so the script can be run again.
+	if shared.PropSet then
+		shared.PropSet.detach()
+	end
+
+	shared.PropSet = PropSet
+
+	if AUTO_BUILD then
+		PropSet.build()
+		warn("Prop set built. " .. tostring(#ITEM_ORDER) .. " props with their versions.")
+	end
+end
+
+-- Safely build the set and handle the errors.
+xpcall(initializeScript, onInitializeError)
+
+return PropSet
+
+-- ============================================================
+-- PropSet
+-- ============================================================
